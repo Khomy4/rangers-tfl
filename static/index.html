@@ -656,7 +656,7 @@ ${canVote ? `
     </div>
   ` : ""}
 </div>
-` : scored && m.voting_annulled ? `<div class="card-sm" style="font-size:13px;color:#e05060;text-align:center">❌ Голосование аннулировано</div>` : scored && m.voting_closed ? `<div class="card-sm" style="font-size:13px;color:#666;text-align:center">🔒 Голосование закрыто</div>` : ""}
+` : scored && m.voting_annulled ? `<div class="card-sm" style="font-size:13px;color:#e05060;text-align:center">❌ Голосование аннулировано${S.me.captain ? `<button onclick="captainReopenVoting(${m.id})" style="display:block;margin:8px auto 0;padding:7px 12px;background:none;border:1px solid #3b82f6;border-radius:8px;color:#3b82f6;font-size:12px;font-weight:700;cursor:pointer">🔄 Открыть голосование заново на 48 ч</button>` : ""}</div>` : scored && m.voting_closed ? `<div class="card-sm" style="font-size:13px;color:#666;text-align:center">🔒 Голосование закрыто${S.me.captain ? `<button onclick="captainReopenVoting(${m.id})" style="display:block;margin:8px auto 0;padding:7px 12px;background:none;border:1px solid #3b82f6;border-radius:8px;color:#3b82f6;font-size:12px;font-weight:700;cursor:pointer">🔄 Открыть голосование заново на 48 ч</button>` : ""}</div>` : scored && m.voting_expired && !S.view ? `<div class="card-sm" style="font-size:13px;color:#666;text-align:center">⏱ Время голосования вышло${S.me.captain ? `<button onclick="captainReopenVoting(${m.id})" style="display:block;margin:8px auto 0;padding:7px 12px;background:none;border:1px solid #3b82f6;border-radius:8px;color:#3b82f6;font-size:12px;font-weight:700;cursor:pointer">🔄 Открыть голосование заново на 48 ч</button>` : ""}</div>` : ""}
 ${voteAdminHtml(m)}
 
 ${S.me.captain && scored && !m.voting_closed && m.vote_counts ? `
@@ -712,6 +712,18 @@ async function captainCloseVoting(mid) {
     toast("✅ Голосование засчитано");
     renderDetail(mid);
   } catch(e) { toast("❌ " + e.message); }
+}
+
+async function captainReopenVoting(mid) {
+  const go = async () => {
+    try {
+      await api(`/api/matches/${mid}/reopen_voting`, {method:"POST"});
+      toast("✅ Голосование открыто на 48 часов");
+      renderDetail(mid);
+    } catch(e) { toast("❌ " + e.message); }
+  };
+  const msg = "Открыть голосование за MVP ещё на 48 часов? Уже отданные голоса сохранятся.";
+  if (tg) tg.showConfirm(msg, ok => { if (ok) go(); }); else if (confirm(msg)) go();
 }
 
 async function captainAnnulVoting(mid) {

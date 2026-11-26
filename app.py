@@ -148,6 +148,9 @@ def init():
         c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS discipline_ok INTEGER DEFAULT NULL")
         c.execute("ALTER TABLE stats ADD COLUMN IF NOT EXISTS yellow_card INTEGER DEFAULT 0")
         c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS voting_opened_at TEXT DEFAULT NULL")
+        # When the 48h MVP voting window starts: the later of match time and the moment the score was entered
+        # (or the captain reopened voting). NULL = match time.
+        c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS voting_start TEXT DEFAULT NULL")
         c.execute("ALTER TABLE matches ADD COLUMN IF NOT EXISTS phase TEXT DEFAULT 'season'")
         c.execute("ALTER TABLE seasons ADD COLUMN IF NOT EXISTS total_games INTEGER DEFAULT 5")
         # Scoring rules version: 1 = old (seasons before Nov 2026), 2 = new rules
@@ -409,6 +412,27 @@ def calc_finance(c: Cur, mid: int) -> dict:
         "mult": mult,
         "rules": rules,
     }
+
+
+VOTING_WINDOW_SEC = 48 * 3600
+
+
+def voting_window_start(m: dict):
+    """Start of the 48h voting window (naive Moscow time) or None if unknown."""
+    starts = []
+    for key in ("match_date", "voting_start"):
+        v = m.get(key)
+        if v:
+            try:
+                starts.append(datetime.fromisoformat(str(v)))
+            except Exception:
+                pass
+    return max(starts) if starts else None
+
+
+def voting_time_over(m: dict) -> bool:
+    st = voting_window_start(m)
+    return bool(st) and (now_local() - st).total_seconds() >= VOTING_WINDOW_SEC
 
 
 def deadline_passed(m) -> bool:
@@ -793,16 +817,9 @@ def match_detail(mid: int, request: Request):
         eligible_n = c.fetchone()["n"]
         d["vote_progress"] = {"mvp_voted": mvp_voted_n, "def_voted": def_voted_n, "eligible": eligible_n}
         # Compute whether 48h deadline has passed (captain decides to close or annul)
-        voting_expired = False
-        if m.get("match_date") and m["voting_closed"] == 0:
-            from datetime import datetime
-            try:
-                match_dt = datetime.fromisoformat(m["match_date"])
-                voting_expired = (now_local() - match_dt).total_seconds() >= 172800
-            except Exception:
-                pass
-        d["voting_expired"] = voting_expired
-        d["voting_opened_at"] = m.get("match_date")
+        d["voting_expired"] = m["voting_closed"] == 0 and voting_time_over(m)
+        ws = voting_window_start(m)
+        d["voting_opened_at"] = ws.isoformat(timespec="minutes") if ws else None
         d["voting_annulled"] = m["voting_closed"] == 2
         d["phase"] = m.get("phase") or "season"
 
@@ -928,7 +945,15 @@ def set_score(mid: int, x: ScoreIn, request: Request):
     if not is_captain(p):
         raise HTTPException(403)
     with db() as c:
+        c.execute("SELECT gf FROM matches WHERE id=?", (mid,))
+        prev = c.fetchone()
+        if not prev:
+            raise HTTPException(404)
         c.execute("UPDATE matches SET gf=?,ga=? WHERE id=?", (x.gf, x.ga, mid))
+        if prev["gf"] is None:
+            # Voting can only start once the score is in: the 48h window starts now
+            c.execute("UPDATE matches SET voting_start=? WHERE id=?",
+                      (now_local().isoformat(timespec="minutes"), mid))
         return calc_finance(c, mid)
 
 
@@ -939,6 +964,24 @@ def close_voting(mid: int, request: Request):
         raise HTTPException(403)
     with db() as c:
         c.execute("UPDATE matches SET voting_closed=1 WHERE id=?", (mid,))
+    return {"ok": True}
+
+
+@app.post("/api/matches/{mid}/reopen_voting")
+def reopen_voting(mid: int, request: Request):
+    """Captain reopens MVP voting for another 48 hours (votes already cast are kept)."""
+    p = get_player(request)
+    if not is_captain(p):
+        raise HTTPException(403)
+    with db() as c:
+        c.execute("SELECT gf FROM matches WHERE id=?", (mid,))
+        m = c.fetchone()
+        if not m:
+            raise HTTPException(404)
+        if m["gf"] is None:
+            raise HTTPException(400, "Сначала внеси счёт матча")
+        c.execute("UPDATE matches SET voting_closed=0, voting_start=? WHERE id=?",
+                  (now_local().isoformat(timespec="minutes"), mid))
     return {"ok": True}
 
 
@@ -1087,17 +1130,9 @@ def vote(mid: int, x: VoteIn, request: Request):
             raise HTTPException(404)
         if m["voting_closed"]:
             raise HTTPException(403, "Голосование закрыто")
-        # Block voting after 48h deadline (captain decides manually)
-        if m.get("match_date"):
-            from datetime import datetime
-            try:
-                match_dt = datetime.fromisoformat(m["match_date"])
-                if (now_local() - match_dt).total_seconds() >= 172800:
-                    raise HTTPException(403, "Время голосования истекло")
-            except HTTPException:
-                raise
-            except Exception:
-                pass
+        # Block voting after the 48h window (captain decides manually)
+        if voting_time_over(m):
+            raise HTTPException(403, "Время голосования истекло")
         if m["gf"] is None:
             raise HTTPException(403, "Матч ещё не сыгран")
         if x.vtype not in ("mvp", "defense"):
