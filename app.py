@@ -5,8 +5,9 @@ from urllib.parse import parse_qsl
 from datetime import datetime
 from typing import Optional
 import psycopg2, psycopg2.extras
+import time
 from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -17,6 +18,9 @@ DATABASE_URL = os.getenv("DATABASE_URL", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CAPTAIN_ID = int(os.getenv("CAPTAIN_TELEGRAM_ID", "0") or 0)
 DEV = os.getenv("DEV_MODE", "false").lower() == "true"
+BOT_USERNAME = os.getenv("BOT_USERNAME", "rangers_tfl_bot")  # public bot name, used by the website login button
+SESSION_COOKIE = "rtfl_session"
+SESSION_DAYS = 90
 APP_TZ = os.getenv("APP_TZ", "Europe/Moscow")
 
 
@@ -232,8 +236,56 @@ init()
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
 
+# Website (browser) login: "Войти через Telegram" button + a signed cookie kept for 90 days.
+# The cookie holds only the Telegram id and an expiry, signed with a key derived from BOT_TOKEN.
+
+def _session_key() -> bytes:
+    return hmac.new(b"rangers-session", BOT_TOKEN.encode(), hashlib.sha256).digest()
+
+
+def make_session(uid: int) -> str:
+    exp = int(time.time()) + SESSION_DAYS * 86400
+    body = f"{uid}.{exp}"
+    sig = hmac.new(_session_key(), body.encode(), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def read_session(token: str):
+    """Return (telegram_id, expires_at) for a valid, unexpired cookie, else None."""
+    try:
+        uid, exp, sig = token.split(".")
+        good = hmac.new(_session_key(), f"{uid}.{exp}".encode(), hashlib.sha256).hexdigest()
+        if not BOT_TOKEN or not hmac.compare_digest(good, sig) or int(exp) < time.time():
+            return None
+        return int(uid), int(exp)
+    except Exception:
+        return None
+
+
+def set_session_cookie(resp, request: Request, uid: int):
+    https = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
+    resp.set_cookie(SESSION_COOKIE, make_session(uid), max_age=SESSION_DAYS * 86400,
+                    httponly=True, secure=https, samesite="lax", path="/")
+
+
+@app.middleware("http")
+async def renew_session(request: Request, call_next):
+    """Sliding 90 days: every visit with a cookie older than a day pushes the expiry forward."""
+    resp = await call_next(request)
+    tok = request.cookies.get(SESSION_COOKIE)
+    if tok and request.url.path.startswith("/api/") and request.url.path != "/api/auth/logout":
+        s = read_session(tok)
+        if s and s[1] - time.time() < (SESSION_DAYS - 1) * 86400:
+            set_session_cookie(resp, request, s[0])
+    return resp
+
+
 def tg_user(request: Request):
     init_data = request.headers.get("X-Telegram-Init-Data", "")
+    if not init_data:
+        s = read_session(request.cookies.get(SESSION_COOKIE, ""))
+        if s:
+            return {"id": s[0]}
     if DEV and not init_data:
         return {"id": CAPTAIN_ID or 1, "first_name": "Артём"}
     parts = dict(parse_qsl(init_data))
@@ -516,6 +568,52 @@ class Round1In(BaseModel):
 @app.get("/")
 def home():
     return FileResponse(BASE / "static/index.html")
+
+
+@app.get("/api/auth/config")
+def auth_config():
+    return {"bot_username": BOT_USERNAME}
+
+
+class TgLoginIn(BaseModel):
+    id: int
+    auth_date: int
+    hash: str
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    username: Optional[str] = None
+    photo_url: Optional[str] = None
+
+
+@app.post("/api/auth/telegram")
+def auth_telegram(x: TgLoginIn, request: Request):
+    """Data from the Telegram Login Widget: verify the signature, then remember the browser for 90 days."""
+    if not BOT_TOKEN:
+        raise HTTPException(500, "Бот не настроен")
+    data = {k: v for k, v in x.model_dump().items() if k != "hash" and v is not None}
+    check = "\n".join(f"{k}={data[k]}" for k in sorted(data))
+    secret = hashlib.sha256(BOT_TOKEN.encode()).digest()
+    calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calc, x.hash):
+        raise HTTPException(401, "Вход через Telegram не подтверждён")
+    if time.time() - x.auth_date > 86400:
+        raise HTTPException(401, "Вход устарел, попробуй ещё раз")
+    with db() as c:
+        c.execute("SELECT id FROM players WHERE telegram_id=?", (x.id,))
+        if not c.fetchone():
+            name = f"{x.first_name or ''} {x.last_name or ''}".strip() or "Игрок"
+            c.execute("INSERT INTO players(telegram_id,name,position,approved) VALUES(?,?,?,?)",
+                      (x.id, name, "", 1 if x.id == CAPTAIN_ID else 0))
+    resp = JSONResponse({"ok": True})
+    set_session_cookie(resp, request, x.id)
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    return resp
 
 
 @app.get("/api/me")

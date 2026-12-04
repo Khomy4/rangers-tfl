@@ -212,7 +212,7 @@ input,select,option{font-family:inherit;outline:none}
     <span class="hdr-title">🏆 Rangers</span>
     <button class="hdr-badge season-btn" id="seasonBtn" onclick="toggleSeasonMenu(event)" aria-haspopup="true" aria-expanded="false" aria-label="Выбрать сезон"><span id="seasonBadge">Сезон 1</span><span class="chev">▼</span></button>
   </div>
-  <div class="hdr-sub" id="hdrSub">Загрузка...</div>
+  <div style="display:flex;align-items:center;gap:10px"><div class="hdr-sub" id="hdrSub">Загрузка...</div><button id="logoutBtn" onclick="logout()" style="display:none;margin-top:3px;background:none;border:none;padding:0;color:#555;font-size:12px;text-decoration:underline;cursor:pointer;font-family:inherit">Выйти</button></div>
   <div class="season-menu" id="seasonMenu" role="menu"></div>
 </div>
 <div class="arch-bar" id="archBar">
@@ -260,7 +260,9 @@ input,select,option{font-family:inherit;outline:none}
 <div class="toast" id="toast"></div>
 
 <script>
-const tg = window.Telegram?.WebApp;
+// Inside Telegram the WebApp object carries signed initData; in a normal browser it is empty,
+// and then we log in with the "Войти через Telegram" button and a 90-day cookie instead.
+const tg = window.Telegram?.WebApp?.initData ? window.Telegram.WebApp : null;
 if (tg) { tg.ready(); tg.expand(); }
 const initData = tg?.initData || "";
 const H = {"Content-Type":"application/json","X-Telegram-Init-Data":initData};
@@ -286,7 +288,8 @@ async function api(url, opts={}) {
     const t = await r.text();
     let msg = t || String(r.status);
     try { const j = JSON.parse(t); if (j && j.detail) msg = typeof j.detail === "string" ? j.detail : "Проверь введённые данные"; } catch(_) {}
-    throw new Error(msg);
+    const err = new Error(msg); err.status = r.status;
+    throw err;
   }
   return r.json();
 }
@@ -311,9 +314,55 @@ function openDetail(mid) {
 function back() { goPage(prevPage); }
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
+function showLogin(msg) {
+  document.querySelector(".nav").style.display = "none";
+  document.getElementById("seasonBtn").style.display = "none";
+  document.getElementById("hdrSub").textContent = "Вход";
+  document.getElementById("pg-matches").innerHTML = `
+<div style="max-width:360px;margin:60px auto 0;text-align:center">
+  <div style="font-size:44px;margin-bottom:10px">⚽</div>
+  <div style="font-size:20px;font-weight:900;margin-bottom:8px">Rangers TFL</div>
+  <div style="font-size:13px;color:#888;line-height:1.6;margin-bottom:22px">Войди через Telegram — это тот же аккаунт, что и в боте @${esc(window._botName || "rangers_tfl_bot")}. Браузер запомнит тебя на 90 дней.</div>
+  <div id="tgLogin" style="min-height:48px;display:flex;justify-content:center"></div>
+  ${msg ? `<div style="font-size:12px;color:#e05060;margin-top:14px">${esc(msg)}</div>` : ""}
+  <div style="font-size:11px;color:#444;margin-top:22px;line-height:1.6">Если кнопка не появилась — проверь интернет или открой приложение через бота в Telegram.</div>
+</div>`;
+  const sc = document.createElement("script");
+  sc.async = true;
+  sc.src = "https://telegram.org/js/telegram-widget.js?22";
+  sc.setAttribute("data-telegram-login", window._botName || "rangers_tfl_bot");
+  sc.setAttribute("data-size", "large");
+  sc.setAttribute("data-radius", "10");
+  sc.setAttribute("data-onauth", "onTelegramAuth(user)");
+  sc.setAttribute("data-request-access", "write");
+  document.getElementById("tgLogin").appendChild(sc);
+}
+
+async function onTelegramAuth(user) {
+  try {
+    await api("/api/auth/telegram", {method:"POST", body:JSON.stringify(user)});
+    location.reload();
+  } catch(e) { showLogin(e.message); }
+}
+
+async function logout() {
+  try { await api("/api/auth/logout", {method:"POST"}); } catch(e) {}
+  location.reload();
+}
+
 async function boot() {
   try {
-    S.me = await api("/api/me");
+    try {
+      S.me = await api("/api/me");
+    } catch(e) {
+      if (!tg && e.status === 401) {
+        try { window._botName = (await api("/api/auth/config")).bot_username; } catch(_) {}
+        showLogin();
+        return;
+      }
+      throw e;
+    }
+    if (!tg) document.getElementById("logoutBtn").style.display = "";
     document.getElementById("hdrSub").textContent =
       S.me.player.name + (S.me.captain ? " · капитан" : "");
 
