@@ -5,8 +5,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Rangers TFL</title>
-<script src="https://telegram.org/js/telegram-web-app.js">
-</script>
+<!-- Telegram Mini App SDK served from our own server: telegram.org may be unreachable without VPN -->
+<script src="/static/telegram-web-app.js"></script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0d0d0d;color:#f0f0f0;min-height:100vh;padding-bottom:calc(96px + env(safe-area-inset-bottom, 0px))}
@@ -336,6 +336,13 @@ function showLogin(msg) {
   sc.setAttribute("data-onauth", "onTelegramAuth(user)");
   sc.setAttribute("data-request-access", "write");
   document.getElementById("tgLogin").appendChild(sc);
+  // The login button itself comes from telegram.org; tell the user if it can't load
+  setTimeout(() => {
+    const box = document.getElementById("tgLogin");
+    if (box && !box.querySelector("iframe")) {
+      box.insertAdjacentHTML("afterend", `<div style="font-size:12px;color:#f59e0b;margin-top:12px;line-height:1.6">Кнопка входа не загрузилась: сайт telegram.org сейчас недоступен.<br>Для первого входа включи VPN — потом браузер запомнит тебя на 90 дней и VPN не понадобится.</div>`);
+    }
+  }, 8000);
 }
 
 async function onTelegramAuth(user) {
